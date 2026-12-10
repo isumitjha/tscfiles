@@ -10,7 +10,8 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach } from "vitest";
+import { setTimeout as sleep } from "node:timers/promises";
+import { afterEach, expect } from "vitest";
 import { main } from "../main.ts";
 
 export const ROOT = path.resolve(import.meta.dirname, "../..");
@@ -23,6 +24,7 @@ export const TYPESCRIPT = {
     "5.0": path.join(ROOT, "node_modules", "typescript-5.0"),
     "5.9": path.join(ROOT, "node_modules", "typescript-5"),
     "6.0": path.join(ROOT, "node_modules", "typescript"),
+    "7.0": path.join(ROOT, "node_modules", "typescript-7"),
 };
 export type Version = keyof typeof TYPESCRIPT;
 export const VERSIONS = Object.keys(TYPESCRIPT) as Version[];
@@ -109,6 +111,23 @@ export async function tscfiles(cwd: string, ...args: string[]) {
         },
     });
     return { code, stdout, stderr };
+}
+
+/** Waits up to ten seconds for `condition`. */
+export async function until(condition: () => boolean): Promise<void> {
+    for (let i = 0; i < 200 && !condition(); i++) {
+        await sleep(50);
+    }
+    expect(condition()).toBe(true);
+}
+
+export function alive(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 /** Every file in `dir` outside node_modules, with its contents. */

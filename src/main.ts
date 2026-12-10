@@ -149,9 +149,18 @@ function projectFile(name: string, cwd: string): string {
 
 async function run(names: string[], settings: Settings): Promise<number> {
     const { cwd } = settings;
-    const relative = (file: string) => path.relative(cwd, file);
     const files = resolveFiles(names, cwd);
     const projects = new Projects(settings.vue, cwd);
+    try {
+        return await report(files, projects, settings);
+    } finally {
+        projects.close();
+    }
+}
+
+async function report(files: string[], projects: Projects, settings: Settings): Promise<number> {
+    const { cwd } = settings;
+    const relative = (file: string) => path.relative(cwd, file);
     const groups = new Map<Project, string[]>();
     if (settings.project) {
         groups.set(projects.load(projectFile(settings.project, cwd)), files);
@@ -179,8 +188,10 @@ async function run(names: string[], settings: Settings): Promise<number> {
         for (const diagnostic of result.diagnostics) {
             const { file } = diagnostic;
             // Errors without a file, such as an option the project's tsconfig sets wrongly,
-            // concern every file checked.
-            const relevant = file === undefined || mine.has(project.key(file));
+            // concern every file checked, and so do errors in a tsconfig, which TypeScript 7
+            // reports where it finds them.
+            const relevant =
+                file === undefined || file.endsWith(".json") || mine.has(project.key(file));
             if (!relevant && !settings.all) {
                 if (diagnostic.category === "error") {
                     hidden.add(id(diagnostic));

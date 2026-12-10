@@ -2,30 +2,21 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
-import { fakeTypeScript, fixture, leftovers, ROOT, tsconfig } from "./test/fixture.ts";
+import {
+    alive,
+    fakeTypeScript,
+    fixture,
+    leftovers,
+    ROOT,
+    tsconfig,
+    until,
+} from "./test/fixture.ts";
 
 const CLI = path.join(ROOT, "src", "cli.ts");
 
 function cli(cwd: string, ...args: string[]) {
     return spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: "utf8", timeout: 60_000 });
-}
-
-async function until(condition: () => boolean): Promise<void> {
-    for (let i = 0; i < 200 && !condition(); i++) {
-        await sleep(50);
-    }
-    expect(condition()).toBe(true);
-}
-
-function alive(pid: number): boolean {
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch {
-        return false;
-    }
 }
 
 describe("the tscfiles command", () => {

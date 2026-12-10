@@ -4,6 +4,10 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- TypeScript 7 support. Its native `tsc` checks the files, and tscfiles reads tsconfig files through TypeScript 7's `typescript/unstable/sync` API, since it has no compiler API in JavaScript. Errors that TypeScript 7 reports inside a tsconfig are always shown.
+
 ## [0.1.0]
 
 ### Added

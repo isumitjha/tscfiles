@@ -2,6 +2,7 @@ import { chmodSync, readFileSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+    alive,
     fakeTypeScript,
     fixture,
     installed,
@@ -12,6 +13,7 @@ import {
     TYPESCRIPT,
     tscfiles,
     tsconfig,
+    until,
     VERSION,
     VERSIONS,
 } from "./test/fixture.ts";
@@ -134,30 +136,33 @@ describe.each(VERSIONS)("with TypeScript %s", (version) => {
         expect(await tscfiles(dir, "src/a.ts")).toEqual({ code: 0, stdout: "", stderr: "" });
     });
 
-    // ${configDir} needs TypeScript 5.5, and TypeScript 6 deprecates baseUrl.
-    it.skipIf(!since55)(`resolves imports through a baseUrl set with ${CONFIG_DIR}`, async () => {
-        const dir = fixture(
-            {
-                "config/base.json": JSON.stringify({
-                    compilerOptions: {
-                        baseUrl: `${CONFIG_DIR}/src`,
-                        paths: { "@/*": ["./*"] },
-                        ...(version === "6.0" ? { ignoreDeprecations: "6.0" } : {}),
-                    },
-                }),
-                "tsconfig.json": tsconfig({ extends: "./config/base.json", include: ["src"] }),
-                "src/lib/y.ts": "export const y = 1;\n",
-                "src/app/a.ts":
-                    "import { y } from 'lib/y';\nimport { y as z } from '@/lib/y';\nexport const n: number = y + z;\n",
-            },
-            version,
-        );
-        expect(await tscfiles(dir, "src/app/a.ts")).toEqual({
-            code: 0,
-            stdout: "",
-            stderr: "",
-        });
-    });
+    // ${configDir} needs TypeScript 5.5; TypeScript 6 deprecates baseUrl and 7 removes it.
+    it.skipIf(!since55 || version === "7.0")(
+        `resolves imports through a baseUrl set with ${CONFIG_DIR}`,
+        async () => {
+            const dir = fixture(
+                {
+                    "config/base.json": JSON.stringify({
+                        compilerOptions: {
+                            baseUrl: `${CONFIG_DIR}/src`,
+                            paths: { "@/*": ["./*"] },
+                            ...(version === "6.0" ? { ignoreDeprecations: "6.0" } : {}),
+                        },
+                    }),
+                    "tsconfig.json": tsconfig({ extends: "./config/base.json", include: ["src"] }),
+                    "src/lib/y.ts": "export const y = 1;\n",
+                    "src/app/a.ts":
+                        "import { y } from 'lib/y';\nimport { y as z } from '@/lib/y';\nexport const n: number = y + z;\n",
+                },
+                version,
+            );
+            expect(await tscfiles(dir, "src/app/a.ts")).toEqual({
+                code: 0,
+                stdout: "",
+                stderr: "",
+            });
+        },
+    );
 
     it("finds relative entries in `types` from the project's tsconfig", async () => {
         const dir = fixture(
@@ -617,7 +622,7 @@ describe.each(VERSIONS)("with TypeScript %s", (version) => {
         );
         const { code, stdout } = await tscfiles(dir, "src/good.ts");
         expect(code).toBe(1);
-        expect(stdout).toMatch(/^error TS5069: Option 'declarationMap' cannot be specified /);
+        expect(stdout).toContain("error TS5069: Option 'declarationMap' cannot be specified ");
     });
 
     it("stops following project references that form a cycle or are missing", async () => {
@@ -637,7 +642,28 @@ describe.each(VERSIONS)("with TypeScript %s", (version) => {
         expect(result.stderr).toContain("no tsconfig includes");
     });
 
-    it("reports a tsconfig that does not parse as a setup error", async () => {
+    it.skipIf(version !== "7.0")(
+        "reads a tsconfig whose --showConfig output is large",
+        async () => {
+            // About 1.2 MiB of `paths` targets, as --showConfig prints them back.
+            const targets = Array.from(
+                { length: 2000 },
+                (_, i) => `./gen/${"x".repeat(600)}${i}/*`,
+            );
+            const dir = fixture(
+                {
+                    "tsconfig.json": tsconfig({
+                        compilerOptions: { paths: { "never/*": targets } },
+                    }),
+                    "src/good.ts": GOOD,
+                },
+                version,
+            );
+            expect(await tscfiles(dir, "src/good.ts")).toEqual({ code: 0, stdout: "", stderr: "" });
+        },
+    );
+
+    it("reports a tsconfig that does not parse", async () => {
         const dir = fixture(
             {
                 "tsconfig.json": tsconfig({ compilerOptions: { notAnOption: true } }),
@@ -646,8 +672,36 @@ describe.each(VERSIONS)("with TypeScript %s", (version) => {
             version,
         );
         const result = await tscfiles(dir, "src/good.ts");
-        expect(result.code).toBe(2);
-        expect(result.stderr).toContain("error TS5023: Unknown compiler option 'notAnOption'.");
+        const error = "error TS5023: Unknown compiler option 'notAnOption'.";
+        if (version === "7.0") {
+            // TypeScript 7 reads tsconfig files without complaint; tsc reports the error.
+            expect(result.code).toBe(1);
+            expect(result.stdout).toMatch(new RegExp(`^tsconfig\\.json\\(1,\\d+\\): ${error}`));
+        } else {
+            expect(result.code).toBe(2);
+            expect(result.stderr).toContain(error);
+        }
+    });
+
+    it("attributes errors when PWD reaches the project through a symlink", async () => {
+        // The link sits higher up than the project, so a path relative to one is wrong from the other.
+        const dir = fixture(
+            { "packages/app/tsconfig.json": tsconfig(), "packages/app/src/bad.ts": BAD },
+            version,
+        );
+        const alias = path.join(dir, "app");
+        symlinkSync(path.join(dir, "packages", "app"), alias, "junction");
+        const pwd = process.env.PWD;
+        process.env.PWD = alias;
+        try {
+            expect(await tscfiles(alias, "src/bad.ts")).toEqual({
+                code: 1,
+                stdout: `src/bad.ts(1,14): ${TS2322}\n\nFound 1 error.\n`,
+                stderr: "",
+            });
+        } finally {
+            process.env.PWD = pwd;
+        }
     });
 
     it("prints JSON with every diagnostic field", async () => {
@@ -770,13 +824,13 @@ describe("setup errors exit 2", () => {
         },
     );
 
-    it.each(["4.9.5", "7.0.2"])("when the project has TypeScript %s", async (unsupported) => {
+    it.each(["4.9.5", "8.0.0"])("when the project has TypeScript %s", async (unsupported) => {
         const dir = fixture({ "tsconfig.json": tsconfig(), "a.ts": GOOD }, null);
         fakeTypeScript(dir, "", unsupported);
         const result = await tscfiles(dir, "a.ts");
         expect(result.code).toBe(2);
         expect(result.stderr).toContain(
-            `is TypeScript ${unsupported}; tscfiles supports TypeScript 5 and 6.`,
+            `is TypeScript ${unsupported}; tscfiles supports TypeScript 5 to 7.`,
         );
     });
 });
@@ -836,6 +890,30 @@ process.exitCode = 2;`,
             stderr: "",
         });
     });
+
+    // TypeScript 7's launcher does this on Windows and on Node.js before 22.15.
+    it.skipIf(process.platform === "win32")(
+        "stops a compiler that tsc runs as a child process when the time is up",
+        async () => {
+            const dir = fixture({ "tsconfig.json": tsconfig(), "a.ts": GOOD }, null);
+            const pidFile = path.join(dir, "compiler.pid");
+            const compiler = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 30_000);`;
+            fakeTypeScript(
+                dir,
+                `require("node:child_process").execFileSync(process.execPath, ["-e", ${JSON.stringify(compiler)}], { stdio: "inherit" });`,
+            );
+            const started = Date.now();
+            const result = await tscfiles(dir, "--timeout", "2", "a.ts");
+            expect(result).toEqual({
+                code: 2,
+                stdout: "",
+                stderr: "tscfiles: tsc did not finish within 2 seconds\n",
+            });
+            expect(Date.now() - started).toBeLessThan(10_000);
+            const compilerPid = Number(readFileSync(pidFile, "utf8"));
+            await until(() => !alive(compilerPid));
+        },
+    );
 
     it("passes on output that is not a diagnostic", async () => {
         const dir = fixture({ "tsconfig.json": tsconfig(), "a.ts": GOOD }, null);
@@ -949,6 +1027,16 @@ process.exitCode = 2;`;
             expect.objectContaining({ file: path.join("src", "App.vue"), line: 3, code: 2322 }),
         ]);
         expect(result.stderr).toBe("");
+    });
+
+    it("exits 2 when the project has TypeScript 7, which vue-tsc does not support", async () => {
+        const dir = fixture(
+            { "tsconfig.json": tsconfig(), "src/App.vue": '<script setup lang="ts"></script>\n' },
+            "7.0",
+        );
+        const result = await tscfiles(dir, "--vue", "src/App.vue");
+        expect(result.code).toBe(2);
+        expect(result.stderr).toContain("vue-tsc needs TypeScript 5 or 6");
     });
 
     it("exits 2 when vue-tsc is not installed", async () => {
