@@ -1,0 +1,239 @@
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import path from "node:path";
+import { parseArgs } from "node:util";
+import { check } from "./check.ts";
+import { type Diagnostic, formatDiagnostic } from "./diagnostics.ts";
+import { givenPath } from "./paths.ts";
+import { type Project, Projects, SetupError } from "./project.ts";
+
+const HELP = `Usage: tscfiles [options] <file...>
+
+Type-check only the given files with the project's own TypeScript and the tsconfig that
+includes each file, and report the errors in those files.
+
+Options:
+  -p, --project <tsconfig>  check every file with this tsconfig instead of finding one
+      --all                 also report errors in files that the given files import
+      --vue                 run vue-tsc instead of tsc, for .vue files
+      --json                print the result as JSON
+      --timeout <seconds>   stop tsc after this many seconds (default: 600)
+  -h, --help                show this help
+  -v, --version             show the version
+
+Exit status: 0 no errors, 1 type errors, 2 usage or setup error.
+Put -- before file names that start with a dash.
+`;
+
+export interface Io {
+    /** Directory that file arguments and printed paths are relative to. */
+    cwd: string;
+    stdout(text: string): void;
+    stderr(text: string): void;
+    /** Aborting stops a running tsc; temporary files are removed before main() settles. */
+    signal?: AbortSignal;
+}
+
+function version(): string {
+    const manifest = new URL("../package.json", import.meta.url);
+    return JSON.parse(readFileSync(manifest, "utf8")).version;
+}
+
+export async function main(argv: string[], io: Io): Promise<number> {
+    let parsed: ReturnType<typeof parse>;
+    try {
+        parsed = parse(argv);
+    } catch (error) {
+        io.stderr(`tscfiles: ${(error as Error).message}\nRun tscfiles --help for usage.\n`);
+        return 2;
+    }
+    const { values, positionals } = parsed;
+    if (values.help) {
+        io.stdout(HELP);
+        return 0;
+    }
+    if (values.version) {
+        io.stdout(`${version()}\n`);
+        return 0;
+    }
+    const timeout = Number(values.timeout ?? 600);
+    if (!Number.isFinite(timeout) || timeout <= 0) {
+        io.stderr("tscfiles: --timeout needs a number of seconds above 0\n");
+        return 2;
+    }
+    if (positionals.length === 0) {
+        io.stderr("tscfiles: no files given\nRun tscfiles --help for usage.\n");
+        return 2;
+    }
+    try {
+        return await run(positionals, {
+            ...io,
+            cwd: realpathSync.native(io.cwd),
+            project: values.project,
+            all: values.all ?? false,
+            vue: values.vue ?? false,
+            json: values.json ?? false,
+            // setTimeout() fires at once for anything above 2^31 - 1 milliseconds (24.8 days).
+            timeoutMs: Math.min(timeout * 1000, 2 ** 31 - 1),
+        });
+    } catch (error) {
+        if (error instanceof SetupError) {
+            io.stderr(`tscfiles: ${error.message}\n`);
+            return 2;
+        }
+        throw error;
+    }
+}
+
+function parse(argv: string[]) {
+    return parseArgs({
+        args: argv,
+        allowPositionals: true,
+        strict: true,
+        options: {
+            project: { type: "string", short: "p" },
+            all: { type: "boolean" },
+            vue: { type: "boolean" },
+            json: { type: "boolean" },
+            timeout: { type: "string" },
+            help: { type: "boolean", short: "h" },
+            version: { type: "boolean", short: "v" },
+        },
+    });
+}
+
+interface Settings extends Io {
+    project: string | undefined;
+    all: boolean;
+    vue: boolean;
+    json: boolean;
+    timeoutMs: number;
+}
+
+/** Each argument as an absolute path, once, in the order given. */
+function resolveFiles(names: string[], cwd: string): string[] {
+    const files = new Map<string, string>();
+    const problems: string[] = [];
+    for (const name of names) {
+        const absolute = path.resolve(cwd, name);
+        const stat = statSync(absolute, { throwIfNoEntry: false });
+        if (/[\r\n]/.test(name)) {
+            // tsc prints one diagnostic per line, so such a name could not be told apart.
+            problems.push(`${JSON.stringify(name)}: file names with line breaks are not supported`);
+        } else if (!stat) {
+            problems.push(`${name}: no such file`);
+        } else if (!stat.isFile()) {
+            problems.push(`${name}: not a file`);
+        } else {
+            const real = realpathSync.native(absolute);
+            if (!files.has(real)) {
+                files.set(real, givenPath(absolute, real));
+            }
+        }
+    }
+    if (problems.length > 0) {
+        throw new SetupError(problems.join("\n"));
+    }
+    return [...files.values()];
+}
+
+function projectFile(name: string, cwd: string): string {
+    let config = path.resolve(cwd, name);
+    if (statSync(config, { throwIfNoEntry: false })?.isDirectory()) {
+        config = path.join(config, "tsconfig.json");
+    }
+    if (!statSync(config, { throwIfNoEntry: false })?.isFile()) {
+        throw new SetupError(`--project ${name}: no such file`);
+    }
+    return realpathSync(config);
+}
+
+async function run(names: string[], settings: Settings): Promise<number> {
+    const { cwd } = settings;
+    const relative = (file: string) => path.relative(cwd, file);
+    const files = resolveFiles(names, cwd);
+    const projects = new Projects(settings.vue, cwd);
+    const groups = new Map<Project, string[]>();
+    if (settings.project) {
+        groups.set(projects.load(projectFile(settings.project, cwd)), files);
+    } else {
+        for (const file of files) {
+            const { project, included } = projects.find(file);
+            if (!included) {
+                settings.stderr(
+                    `tscfiles: warning: no tsconfig includes ${relative(file)}; ` +
+                        `checking it with ${relative(project.config)}\n`,
+                );
+            }
+            groups.set(project, [...(groups.get(project) ?? []), file]);
+        }
+    }
+
+    const shown: Diagnostic[] = [];
+    const hidden = new Set<string>();
+    const seen = new Set<string>();
+    const id = (d: Diagnostic) => JSON.stringify([d.file, d.line, d.column, d.code, d.message]);
+    for (const [project, group] of groups) {
+        const result = await check(project, group, settings);
+        settings.stderr(result.other);
+        const mine = new Set(group.map((file) => project.key(file)));
+        for (const diagnostic of result.diagnostics) {
+            const { file } = diagnostic;
+            // Errors without a file, such as an option the project's tsconfig sets wrongly,
+            // concern every file checked.
+            const relevant = file === undefined || mine.has(project.key(file));
+            if (!relevant && !settings.all) {
+                if (diagnostic.category === "error") {
+                    hidden.add(id(diagnostic));
+                }
+            } else if (!seen.has(id(diagnostic))) {
+                seen.add(id(diagnostic));
+                shown.push(diagnostic);
+            }
+        }
+    }
+    // A file passed for one tsconfig can show up in another tsconfig's run through an import.
+    const hiddenCount = [...hidden].filter((key) => !seen.has(key)).length;
+    const errors = shown.filter((d) => d.category === "error").length;
+
+    if (settings.json) {
+        const report = {
+            diagnostics: shown.map((d) => ({
+                file: d.file === undefined ? null : relative(d.file),
+                line: d.line ?? null,
+                column: d.column ?? null,
+                category: d.category,
+                code: d.code,
+                message: d.message,
+            })),
+            hidden: hiddenCount,
+            projects: [...groups].map(([project, group]) => ({
+                tsconfig: relative(project.config),
+                typescript: project.typescript.tool.version,
+                files: group.map(relative),
+            })),
+        };
+        settings.stdout(`${JSON.stringify(report, null, 2)}\n`);
+    } else {
+        for (const diagnostic of shown) {
+            settings.stdout(`${formatDiagnostic(diagnostic, cwd)}\n`);
+        }
+        const summary = [];
+        if (errors > 0) {
+            summary.push(`Found ${plural(errors, "error")}.`);
+        }
+        if (hiddenCount > 0) {
+            summary.push(
+                `${plural(hiddenCount, "error")} in other files ${hiddenCount === 1 ? "was" : "were"} ` +
+                    "not reported; --all shows them.",
+            );
+        }
+        if (summary.length > 0) {
+            settings.stdout(`${shown.length > 0 ? "\n" : ""}${summary.join(" ")}\n`);
+        }
+    }
+    return errors > 0 ? 1 : 0;
+}
+
+function plural(count: number, noun: string): string {
+    return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
