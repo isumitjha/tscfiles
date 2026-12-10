@@ -4,6 +4,8 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.2.0]
+
 ### Added
 
 - `--changed` checks the TypeScript files that differ from git's `HEAD`, staged or not, and new files that git does not ignore, without lint-staged. Changed files with no tsconfig above them are skipped with a warning.
