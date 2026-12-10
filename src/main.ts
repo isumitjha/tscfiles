@@ -3,16 +3,20 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { check } from "./check.ts";
 import { type Diagnostic, formatDiagnostic } from "./diagnostics.ts";
+import { changedFiles } from "./git.ts";
 import { givenPath } from "./paths.ts";
-import { type Project, Projects, SetupError } from "./project.ts";
+import { NoTsconfigError, type Project, Projects, SetupError } from "./project.ts";
 
 const HELP = `Usage: tscfiles [options] <file...>
+       tscfiles [options] --changed [file...]
 
 Type-check only the given files with the project's own TypeScript and the tsconfig that
 includes each file, and report the errors in those files.
 
 Options:
   -p, --project <tsconfig>  check every file with this tsconfig instead of finding one
+      --changed             also check the TypeScript files that differ from git's HEAD,
+                            and new files that git does not ignore
       --all                 also report errors in files that the given files import
       --vue                 run vue-tsc instead of tsc, for .vue files
       --json                print the result as JSON
@@ -71,7 +75,7 @@ export async function main(argv: string[], io: Io): Promise<number> {
         }
         ignore.add(Number(number));
     }
-    if (positionals.length === 0) {
+    if (positionals.length === 0 && !values.changed) {
         io.stderr("tscfiles: no files given\nRun tscfiles --help for usage.\n");
         return 2;
     }
@@ -80,6 +84,7 @@ export async function main(argv: string[], io: Io): Promise<number> {
             ...io,
             cwd: realpathSync.native(io.cwd),
             project: values.project,
+            changed: values.changed ?? false,
             all: values.all ?? false,
             vue: values.vue ?? false,
             json: values.json ?? false,
@@ -103,6 +108,7 @@ function parse(argv: string[]) {
         strict: true,
         options: {
             project: { type: "string", short: "p" },
+            changed: { type: "boolean" },
             all: { type: "boolean" },
             vue: { type: "boolean" },
             json: { type: "boolean" },
@@ -116,6 +122,7 @@ function parse(argv: string[]) {
 
 interface Settings extends Io {
     project: string | undefined;
+    changed: boolean;
     all: boolean;
     vue: boolean;
     json: boolean;
@@ -161,18 +168,33 @@ function projectFile(name: string, cwd: string): string {
     return realpathSync(config);
 }
 
+// The files tsc checks as TypeScript; vue-tsc adds .vue.
+const EXTENSIONS = [".ts", ".tsx", ".mts", ".cts"];
+
 async function run(names: string[], settings: Settings): Promise<number> {
     const { cwd } = settings;
-    const files = resolveFiles(names, cwd);
+    const changed = settings.changed
+        ? changedFiles(cwd, settings.vue ? [...EXTENSIONS, ".vue"] : EXTENSIONS)
+        : [];
+    if (settings.changed && names.length + changed.length === 0) {
+        settings.stderr("tscfiles: no TypeScript files have changed\n");
+    }
+    const named = new Set(resolveFiles(names, cwd));
+    const files = resolveFiles([...names, ...changed], cwd);
     const projects = new Projects(settings.vue, cwd);
     try {
-        return await report(files, projects, settings);
+        return await report(files, projects, settings, named);
     } finally {
         projects.close();
     }
 }
 
-async function report(files: string[], projects: Projects, settings: Settings): Promise<number> {
+async function report(
+    files: string[],
+    projects: Projects,
+    settings: Settings,
+    named: Set<string>,
+): Promise<number> {
     const { cwd } = settings;
     const relative = (file: string) => path.relative(cwd, file);
     const groups = new Map<Project, string[]>();
@@ -180,7 +202,21 @@ async function report(files: string[], projects: Projects, settings: Settings): 
         groups.set(projects.load(projectFile(settings.project, cwd)), files);
     } else {
         for (const file of files) {
-            const { project, included } = projects.find(file);
+            let found: ReturnType<Projects["find"]>;
+            try {
+                found = projects.find(file);
+            } catch (error) {
+                // --changed can list a file that belongs to no project, such as a script at the
+                // top of the repository. A file named on the command line still has to have one.
+                if (!(error instanceof NoTsconfigError) || named.has(file)) {
+                    throw error;
+                }
+                settings.stderr(
+                    `tscfiles: warning: no tsconfig.json above ${relative(file)}; skipping it\n`,
+                );
+                continue;
+            }
+            const { project, included } = found;
             if (!included) {
                 settings.stderr(
                     `tscfiles: warning: no tsconfig includes ${relative(file)}; ` +

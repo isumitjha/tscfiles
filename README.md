@@ -56,16 +56,20 @@ repos:
         types_or: [ts, tsx]
 ```
 
-Or by hand, for the files you just changed:
+Or by hand, for the files you name, or for everything you changed since the last commit:
 
 ```sh
 npx tscfiles src/api/user.ts src/api/user.test.ts
+npx tscfiles --changed
 ```
+
+`--changed` asks git for the `.ts`, `.tsx`, `.mts` and `.cts` files (and `.vue` with `--vue`) that differ from `HEAD`, staged or not, plus new files that git does not ignore, anywhere in the repository. Deleted files are skipped and renamed files are checked under their new name. A changed file with no `tsconfig.json` above it, such as a script at the top of the repository, is skipped with a warning. Files named on the command line are checked as well, and must have one. When nothing has changed it says so and exits 0. In a pre-commit hook, prefer lint-staged, which passes exactly the staged files.
 
 Put `--` before file names that start with a dash: `tscfiles -- -draft.ts`. Without it the name is read as an option and rejected.
 
 | Option | What it does |
 | ------ | ------------ |
+| `--changed` | Also check the TypeScript files that differ from git's `HEAD`, and new files that git does not ignore |
 | `-p, --project <tsconfig>` | Check every file with this tsconfig (or the `tsconfig.json` in this directory) instead of finding one per file |
 | `--all` | Also report errors in the files that the given files import |
 | `--vue` | Run the project's `vue-tsc` instead of `tsc`, for `.vue` files |
@@ -159,10 +163,6 @@ For each tsconfig, tscfiles writes a temporary tsconfig like this one and runs `
 - **`node_modules` is required.** Yarn Plug'n'Play installs have none, so tscfiles cannot find TypeScript there.
 - **`SIGKILL` leaves the temporary directory behind**, since nothing can run after it. It is safe to delete, and `.tscfiles-*` can go in `.gitignore`.
 
-## Roadmap
-
-- `--changed`: check the TypeScript files that differ from git's `HEAD`, without lint-staged.
-
 ## Development
 
 Requires Node.js 22 or newer; the tests run `src/cli.ts` directly, which needs 22.18 or newer. CI runs on Node.js 22, 24 and 26.
@@ -177,7 +177,7 @@ Requires Node.js 22 or newer; the tests run `src/cli.ts` directly, which needs 2
 | `npm run build` | Compile `src/` to `dist/` |
 | `npm run check` | Lint, typecheck, test and build, as CI does |
 
-`node dist/cli.js <file...>` runs the build, and `node src/cli.ts <file...>` runs the source directly. There are no runtime dependencies. `src/project.ts` finds TypeScript and the tsconfig for each file, `src/paths.ts` compares paths, `src/check.ts` writes the temporary tsconfig and runs `tsc`, `src/diagnostics.ts` reads its output, and `src/main.ts` handles the options and the report.
+`node dist/cli.js <file...>` runs the build, and `node src/cli.ts <file...>` runs the source directly. There are no runtime dependencies. `src/project.ts` finds TypeScript and the tsconfig for each file, `src/paths.ts` compares paths, `src/check.ts` writes the temporary tsconfig and runs `tsc`, `src/diagnostics.ts` reads its output, `src/git.ts` lists changed files, and `src/main.ts` handles the options and the report.
 
 The tests build small projects in temporary directories and run real TypeScript 5.0, 5.9, 6.0 and 7.0 against them (the `typescript-5.0`, `typescript-5`, `typescript` and `typescript-7` devDependencies), including monorepos, project references, `extends` chains, global declaration files and path aliases. Stand-ins for `tsc` and `vue-tsc` cover crashes, timeouts, interruption and the contents of the temporary tsconfig, and `src/package.test.ts` installs the packed package into a project and runs it.
 

@@ -6,6 +6,7 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ### Added
 
+- `--changed` checks the TypeScript files that differ from git's `HEAD`, staged or not, and new files that git does not ignore, without lint-staged. Changed files with no tsconfig above them are skipped with a warning.
 - `--ignore <codes>` leaves errors with the given codes, such as `TS6133`, out of the report and the exit code, and says how many it left out.
 - TypeScript 7 support. Its native `tsc` checks the files, and tscfiles reads tsconfig files through TypeScript 7's `typescript/unstable/sync` API, since it has no compiler API in JavaScript. Errors that TypeScript 7 reports inside a tsconfig are always shown.
 
