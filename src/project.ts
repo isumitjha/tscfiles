@@ -8,6 +8,9 @@ import { fileKey } from "./paths.ts";
 /** A problem that stops the check before tsc can report on the files: exit code 2. */
 export class SetupError extends Error {}
 
+/** No tsconfig.json in a file's directory or any directory above it. */
+export class NoTsconfigError extends SetupError {}
+
 /** A package installed in a project's node_modules, with the script that runs it. */
 export interface Tool {
     dir: string;
@@ -170,7 +173,7 @@ export class Projects {
             }
         }
         if (!nearest) {
-            throw new SetupError(
+            throw new NoTsconfigError(
                 `no tsconfig.json in ${path.dirname(file)} or any directory above it; ` +
                     "pass one with --project",
             );
