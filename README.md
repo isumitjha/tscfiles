@@ -70,6 +70,7 @@ Put `--` before file names that start with a dash: `tscfiles -- -draft.ts`. With
 | `--all` | Also report errors in the files that the given files import |
 | `--vue` | Run the project's `vue-tsc` instead of `tsc`, for `.vue` files |
 | `--json` | Print the result as JSON |
+| `--ignore <codes>` | Do not report errors with these codes, such as `TS6133`; repeat it or separate codes with commas |
 | `--timeout <seconds>` | Stop `tsc` after this long and exit 2 (default 600) |
 | `-h, --help`, `-v, --version` | Show the usage or the version |
 
@@ -96,6 +97,15 @@ $ npx tscfiles src/main.ts
 1 error in other files was not reported; --all shows them.
 ```
 
+`tsc` has no option to ignore an error code ([microsoft/TypeScript#19139](https://github.com/microsoft/TypeScript/issues/19139)), and `// @ts-expect-error` works line by line. `--ignore` drops the codes you name from the report and the exit code, in every file, and says how many errors it dropped:
+
+```console
+$ npx tscfiles --ignore TS6133,TS6196 src/api/user.ts
+1 error with a code passed to --ignore was not reported.
+```
+
+Keep the list short: an ignored code is ignored everywhere, including in the next file that has a real problem of that kind.
+
 `--json` prints the same as one JSON object. Paths are relative to the current directory; `file`, `line` and `column` are `null` for errors that are not about one file. On exit code 2 nothing is printed to standard output and the reason is on standard error.
 
 ```json
@@ -111,6 +121,7 @@ $ npx tscfiles src/main.ts
     }
   ],
   "hidden": 0,
+  "ignored": 0,
   "projects": [
     {
       "tsconfig": "tsconfig.app.json",
@@ -150,7 +161,6 @@ For each tsconfig, tscfiles writes a temporary tsconfig like this one and runs `
 
 ## Roadmap
 
-- Ignoring chosen error codes, which `tsc` has no option for ([microsoft/TypeScript#19139](https://github.com/microsoft/TypeScript/issues/19139)).
 - `--changed`: check the TypeScript files that differ from git's `HEAD`, without lint-staged.
 
 ## Development

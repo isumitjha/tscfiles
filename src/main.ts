@@ -16,6 +16,8 @@ Options:
       --all                 also report errors in files that the given files import
       --vue                 run vue-tsc instead of tsc, for .vue files
       --json                print the result as JSON
+      --ignore <codes>      do not report errors with these codes, such as TS6133;
+                            repeat it or separate codes with commas
       --timeout <seconds>   stop tsc after this many seconds (default: 600)
   -h, --help                show this help
   -v, --version             show the version
@@ -60,6 +62,15 @@ export async function main(argv: string[], io: Io): Promise<number> {
         io.stderr("tscfiles: --timeout needs a number of seconds above 0\n");
         return 2;
     }
+    const ignore = new Set<number>();
+    for (const code of (values.ignore ?? []).flatMap((list) => list.split(","))) {
+        const number = /^\s*(?:TS)?(\d+)\s*$/i.exec(code)?.[1];
+        if (number === undefined) {
+            io.stderr(`tscfiles: --ignore needs error codes such as TS6133, not '${code}'\n`);
+            return 2;
+        }
+        ignore.add(Number(number));
+    }
     if (positionals.length === 0) {
         io.stderr("tscfiles: no files given\nRun tscfiles --help for usage.\n");
         return 2;
@@ -72,6 +83,7 @@ export async function main(argv: string[], io: Io): Promise<number> {
             all: values.all ?? false,
             vue: values.vue ?? false,
             json: values.json ?? false,
+            ignore,
             // setTimeout() fires at once for anything above 2^31 - 1 milliseconds (24.8 days).
             timeoutMs: Math.min(timeout * 1000, 2 ** 31 - 1),
         });
@@ -95,6 +107,7 @@ function parse(argv: string[]) {
             vue: { type: "boolean" },
             json: { type: "boolean" },
             timeout: { type: "string" },
+            ignore: { type: "string", multiple: true },
             help: { type: "boolean", short: "h" },
             version: { type: "boolean", short: "v" },
         },
@@ -106,6 +119,7 @@ interface Settings extends Io {
     all: boolean;
     vue: boolean;
     json: boolean;
+    ignore: Set<number>;
     timeoutMs: number;
 }
 
@@ -179,6 +193,7 @@ async function report(files: string[], projects: Projects, settings: Settings): 
 
     const shown: Diagnostic[] = [];
     const hidden = new Set<string>();
+    const ignored = new Set<string>();
     const seen = new Set<string>();
     const id = (d: Diagnostic) => JSON.stringify([d.file, d.line, d.column, d.code, d.message]);
     for (const [project, group] of groups) {
@@ -192,7 +207,11 @@ async function report(files: string[], projects: Projects, settings: Settings): 
             // reports where it finds them.
             const relevant =
                 file === undefined || file.endsWith(".json") || mine.has(project.key(file));
-            if (!relevant && !settings.all) {
+            if (settings.ignore.has(diagnostic.code)) {
+                if ((relevant || settings.all) && diagnostic.category === "error") {
+                    ignored.add(id(diagnostic));
+                }
+            } else if (!relevant && !settings.all) {
                 if (diagnostic.category === "error") {
                     hidden.add(id(diagnostic));
                 }
@@ -217,6 +236,7 @@ async function report(files: string[], projects: Projects, settings: Settings): 
                 message: d.message,
             })),
             hidden: hiddenCount,
+            ignored: ignored.size,
             projects: [...groups].map(([project, group]) => ({
                 tsconfig: relative(project.config),
                 typescript: project.typescript.tool.version,
@@ -234,8 +254,14 @@ async function report(files: string[], projects: Projects, settings: Settings): 
         }
         if (hiddenCount > 0) {
             summary.push(
-                `${plural(hiddenCount, "error")} in other files ${hiddenCount === 1 ? "was" : "were"} ` +
-                    "not reported; --all shows them.",
+                `${plural(hiddenCount, "error")} in other files ${was(hiddenCount)} not reported; ` +
+                    "--all shows them.",
+            );
+        }
+        if (ignored.size > 0) {
+            summary.push(
+                `${plural(ignored.size, "error")} with a code passed to --ignore ${was(ignored.size)} ` +
+                    "not reported.",
             );
         }
         if (summary.length > 0) {
@@ -247,4 +273,8 @@ async function report(files: string[], projects: Projects, settings: Settings): 
 
 function plural(count: number, noun: string): string {
     return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function was(count: number): string {
+    return count === 1 ? "was" : "were";
 }
