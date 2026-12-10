@@ -727,6 +727,7 @@ describe.each(VERSIONS)("with TypeScript %s", (version) => {
                 },
             ],
             hidden: 1,
+            ignored: 0,
             projects: [
                 {
                     tsconfig: "tsconfig.json",
@@ -735,6 +736,67 @@ describe.each(VERSIONS)("with TypeScript %s", (version) => {
                 },
             ],
         });
+    });
+});
+
+describe("--ignore", () => {
+    const UNUSED = "const unused = 1;\nexport {};\n";
+    const strict = tsconfig({ compilerOptions: { noUnusedLocals: true } });
+
+    it("drops errors with the given codes and says how many", async () => {
+        const dir = fixture({ "tsconfig.json": strict, "a.ts": UNUSED, "b.ts": BAD });
+        expect(await tscfiles(dir, "--ignore", "TS6133", "a.ts")).toEqual({
+            code: 0,
+            stdout: "1 error with a code passed to --ignore was not reported.\n",
+            stderr: "",
+        });
+        expect(await tscfiles(dir, "--ignore", "TS6133", "a.ts", "b.ts")).toEqual({
+            code: 1,
+            stdout:
+                `b.ts(1,14): ${TS2322}\n\n` +
+                "Found 1 error. 1 error with a code passed to --ignore was not reported.\n",
+            stderr: "",
+        });
+    });
+
+    it("takes codes with or without TS, repeated or separated by commas", async () => {
+        const dir = fixture({ "tsconfig.json": strict, "a.ts": UNUSED, "b.ts": BAD });
+        for (const args of [
+            ["--ignore", "ts6133", "--ignore", "2322"],
+            ["--ignore", "TS6133,TS2322"],
+            ["--ignore=6133, 2322"],
+        ]) {
+            const result = await tscfiles(dir, "--json", ...args, "a.ts", "b.ts");
+            expect(result.code).toBe(0);
+            expect(JSON.parse(result.stdout)).toMatchObject({ diagnostics: [], ignored: 2 });
+        }
+    });
+
+    it("leaves errors in imported files out of both counts", async () => {
+        const dir = fixture({
+            "tsconfig.json": strict,
+            "main.ts": "import { bad } from './bad';\nexport const n: number = bad;\n",
+            "bad.ts": BAD,
+        });
+        expect(await tscfiles(dir, "--ignore", "TS2322", "main.ts")).toEqual({
+            code: 0,
+            stdout: "",
+            stderr: "",
+        });
+        const all = await tscfiles(dir, "--ignore", "TS2322", "--all", "--json", "main.ts");
+        expect(JSON.parse(all.stdout)).toMatchObject({ diagnostics: [], hidden: 0, ignored: 1 });
+    });
+
+    it("exits 2 for something that is not an error code", async () => {
+        const dir = fixture({ "tsconfig.json": strict, "a.ts": UNUSED });
+        for (const code of ["TS61x3", "", "TS"]) {
+            const result = await tscfiles(dir, "--ignore", code, "a.ts");
+            expect(result).toEqual({
+                code: 2,
+                stdout: "",
+                stderr: `tscfiles: --ignore needs error codes such as TS6133, not '${code}'\n`,
+            });
+        }
     });
 });
 
