@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -16,7 +17,8 @@ export interface Tool {
 
 export interface TypeScript {
     tool: Tool;
-    api: typeof ts;
+    /** The compiler API of TypeScript 5 and 6. TypeScript 7 has none. */
+    api?: typeof ts;
 }
 
 export interface Project {
@@ -73,14 +75,14 @@ export function findTypeScript(from: string): TypeScript {
         );
     }
     const major = Number.parseInt(tool.version, 10);
-    if (major !== 5 && major !== 6) {
+    if (!(major >= 5 && major <= 7)) {
         throw new SetupError(
-            `${tool.dir} is TypeScript ${tool.version}; tscfiles supports TypeScript 5 and 6.`,
+            `${tool.dir} is TypeScript ${tool.version}; tscfiles supports TypeScript 5 to 7.`,
         );
     }
     let found = installations.get(tool.dir);
     if (!found) {
-        found = { tool, api: load(tool.dir) };
+        found = { tool, api: major < 7 ? load(tool.dir) : undefined };
         installations.set(tool.dir, found);
     }
     return found;
@@ -90,9 +92,26 @@ function isFile(file: string): boolean {
     return statSync(file, { throwIfNoEntry: false })?.isFile() ?? false;
 }
 
+/** What a tsconfig selects, as TypeScript reads it. */
+interface Read {
+    fileNames: string[];
+    options: ts.CompilerOptions;
+    /** Referenced projects, as written: a tsconfig file or a directory that holds one. */
+    references: string[];
+    caseSensitive: boolean;
+}
+
+/** The part of TypeScript 7's `typescript/unstable/sync` API that tscfiles uses. */
+interface Server {
+    parseConfigFile(file: string): { fileNames: string[]; options: ts.CompilerOptions };
+    close(): void;
+}
+
 /** Reads tsconfig files with the TypeScript that sits next to each, and finds the one for a file. */
 export class Projects {
     private readonly parsed = new Map<string, Project>();
+    /** TypeScript 7 API servers, by package directory, until close(). */
+    private readonly servers = new Map<string, Server>();
     private readonly vue: boolean;
     /** Where paths in tsconfig errors are shown relative to. */
     private readonly cwd: string;
@@ -100,6 +119,14 @@ export class Projects {
     constructor(vue: boolean, cwd: string) {
         this.vue = vue;
         this.cwd = cwd;
+    }
+
+    /** Stops the TypeScript 7 processes that read tsconfig files. */
+    close(): void {
+        for (const server of this.servers.values()) {
+            server.close();
+        }
+        this.servers.clear();
     }
 
     load(config: string): Project {
@@ -172,6 +199,23 @@ export class Projects {
     private parse(config: string): Project {
         const typescript = findTypeScript(path.dirname(config));
         const { api } = typescript;
+        const read = api ? this.readWithApi(api, config) : this.readNative(typescript.tool, config);
+        const key = fileKey(read.caseSensitive);
+        const roots = new Set(read.fileNames.map(key));
+        return {
+            config,
+            typescript,
+            options: read.options,
+            roots: read.fileNames,
+            references: read.references.map((ref) =>
+                path.resolve(ref.endsWith(".json") ? ref : path.join(ref, "tsconfig.json")),
+            ),
+            key,
+            includes: (file) => roots.has(key(file)),
+        };
+    }
+
+    private readWithApi(api: typeof ts, config: string): Read {
         const problems: ts.Diagnostic[] = [];
         const host: ts.ParseConfigFileHost = {
             useCaseSensitiveFileNames: api.sys.useCaseSensitiveFileNames,
@@ -208,18 +252,74 @@ export class Projects {
                     .trimEnd(),
             );
         }
-        const key = fileKey(api.sys.useCaseSensitiveFileNames);
-        const roots = new Set(parsed.fileNames.map(key));
         return {
-            config,
-            typescript,
+            fileNames: parsed.fileNames,
             options: parsed.options,
-            roots: parsed.fileNames,
-            references: (parsed.projectReferences ?? []).map(({ path: ref }) =>
-                path.resolve(ref.endsWith(".json") ? ref : path.join(ref, "tsconfig.json")),
-            ),
-            key,
-            includes: (file) => roots.has(key(file)),
+            references: (parsed.projectReferences ?? []).map((ref) => ref.path),
+            caseSensitive: api.sys.useCaseSensitiveFileNames,
+        };
+    }
+
+    /**
+     * TypeScript 7 has no compiler API in JavaScript. Its `typescript/unstable/sync` API, which
+     * talks to the native compiler, lists a tsconfig's root files and options, and
+     * `tsc --showConfig` its references. Neither reports errors in the tsconfig; tsc does when
+     * it checks the files.
+     */
+    private readNative(tool: Tool, config: string): Read {
+        if (this.vue) {
+            throw new SetupError(
+                `vue-tsc needs TypeScript 5 or 6, and ${tool.dir} is TypeScript ${tool.version}`,
+            );
+        }
+        const dir = path.dirname(config);
+        let server = this.servers.get(tool.dir);
+        if (!server) {
+            try {
+                const manifest = JSON.parse(
+                    readFileSync(path.join(tool.dir, "package.json"), "utf8"),
+                );
+                const { API } = load(path.resolve(tool.dir, manifest.exports["./unstable/sync"]));
+                server = new API({ cwd: dir }) as Server;
+            } catch (error) {
+                throw new SetupError(
+                    `cannot start the TypeScript ${tool.version} API in ${tool.dir}: ${(error as Error).message}`,
+                );
+            }
+            this.servers.set(tool.dir, server);
+        }
+        let parsed: ReturnType<Server["parseConfigFile"]>;
+        try {
+            parsed = server.parseConfigFile(config);
+        } catch (error) {
+            throw new SetupError(`TypeScript cannot read ${config}: ${(error as Error).message}`);
+        }
+        const shown = spawnSync(process.execPath, [tool.bin, "--showConfig", "-p", config], {
+            cwd: dir,
+            env: { ...process.env, PWD: dir },
+            encoding: "utf8",
+            timeout: 60_000,
+            // The output lists every root file: about 1 MiB, the default limit, per 20,000.
+            maxBuffer: 256 * 1024 * 1024,
+        });
+        let references: { path: string }[] | undefined;
+        try {
+            references = JSON.parse(shown.stdout).references;
+        } catch {
+            const output = `${shown.stdout ?? ""}${shown.stderr ?? ""}`.trim();
+            throw new SetupError(
+                `tsc --showConfig -p ${config} failed: ${output || shown.error?.message}`,
+            );
+        }
+        // TypeScript itself checks file names this way.
+        const swapped = config.replace(/\w/g, (c) =>
+            c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase(),
+        );
+        return {
+            fileNames: parsed.fileNames,
+            options: parsed.options,
+            references: (references ?? []).map((ref) => path.resolve(dir, ref.path)),
+            caseSensitive: !existsSync(swapped),
         };
     }
 }

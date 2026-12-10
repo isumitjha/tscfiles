@@ -154,10 +154,16 @@ interface Run {
 /** Runs a JavaScript file with this Node.js, without a shell. */
 function spawnNode(script: string, args: string[], cwd: string, options: Options): Promise<Run> {
     return new Promise((resolve, reject) => {
+        const group = process.platform !== "win32";
         const child = spawn(process.execPath, [script, ...args], {
             cwd,
+            // TypeScript 7's native tsc takes its working directory from PWD when PWD names the
+            // same directory, such as through a symlink, and prints paths relative to that.
+            env: { ...process.env, PWD: cwd },
             stdio: ["ignore", "pipe", "pipe"],
-            signal: options.signal,
+            // TypeScript 7's launcher runs the compiler as a child process of its own on Windows
+            // and on Node.js before 22.15. A process group of its own lets both be stopped.
+            detached: group,
         });
         let stdout = "";
         let stderr = "";
@@ -168,16 +174,40 @@ function spawnNode(script: string, args: string[], cwd: string, options: Options
         child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
             stderr += chunk;
         });
+        const stop = (signal: NodeJS.Signals) => {
+            try {
+                if (group && child.pid !== undefined) {
+                    process.kill(-child.pid, signal);
+                } else {
+                    child.kill(signal);
+                }
+            } catch {
+                // It has already exited.
+            }
+            // Where there is no group, a compiler that outlives its launcher keeps the pipes
+            // open; stop waiting for them.
+            child.stdout.destroy();
+            child.stderr.destroy();
+        };
         const timer = setTimeout(() => {
             timedOut = true;
-            child.kill("SIGKILL");
+            stop("SIGKILL");
         }, options.timeoutMs);
+        const abort = () => {
+            stop("SIGTERM");
+            reject(options.signal?.reason);
+        };
+        if (options.signal?.aborted) {
+            abort();
+        }
+        options.signal?.addEventListener("abort", abort, { once: true });
         child.on("error", (error) => {
             clearTimeout(timer);
             reject(error);
         });
         child.on("close", (code, signal) => {
             clearTimeout(timer);
+            options.signal?.removeEventListener("abort", abort);
             resolve({ code, signal, stdout, stderr, timedOut });
         });
     });

@@ -29,7 +29,7 @@ tscfiles is not on npm. Install it from GitHub into the project:
 npm install --save-dev github:isumitjha/tscfiles
 ```
 
-npm builds it from source during the install (its `prepare` script compiles it with `tsc`), so the first install also downloads the build tools. Add `#v0.1.0` to the URL to pin a release. It needs Node.js 22 or newer, and TypeScript 5.0 or newer up to 6.x installed in the project.
+npm builds it from source during the install (its `prepare` script compiles it with `tsc`), so the first install also downloads the build tools. Add `#v0.1.0` to the URL to pin a release. It needs Node.js 22 or newer (22.12 or newer for TypeScript 7), and TypeScript 5.0 or newer up to 7.x installed in the project.
 
 ## Use it
 
@@ -89,7 +89,7 @@ Files are grouped by tsconfig, and each group is one `tsc` run, so a monorepo co
 
 ## What gets reported
 
-`tsc` checks the given files together with everything they import, so their types are real. By default tscfiles prints only the errors in the files you passed, plus errors that concern the whole run, such as a broken tsconfig or a missing `@types` package. Errors that `tsc` found in imported files are counted and mentioned at the end; `--all` prints them too. The rest of the project is not checked, apart from its declaration files, which are included for their global types.
+`tsc` checks the given files together with everything they import, so their types are real. By default tscfiles prints only the errors in the files you passed, plus errors that concern the whole run, such as an error in a tsconfig or a missing `@types` package. Errors that `tsc` found in imported files are counted and mentioned at the end; `--all` prints them too. The rest of the project is not checked, apart from its declaration files, which are included for their global types.
 
 ```console
 $ npx tscfiles src/main.ts
@@ -134,7 +134,7 @@ For each tsconfig, tscfiles writes a temporary tsconfig like this one and runs `
 }
 ```
 
-- **Declaration files stay.** `files` holds the given files plus every declaration file the project's tsconfig includes (`.d.ts`, `.d.mts`, `.d.cts` and `.d.*.ts`), so `declare module '*.svg'`, `vite-env.d.ts` and other global declarations still apply. TypeScript's own parser works out which files the tsconfig includes, so `include`, `exclude` and `files` mean exactly what they mean to `tsc`.
+- **Declaration files stay.** `files` holds the given files plus every declaration file the project's tsconfig includes (`.d.ts`, `.d.mts`, `.d.cts` and `.d.*.ts`), so `declare module '*.svg'`, `vite-env.d.ts` and other global declarations still apply. TypeScript itself works out which files the tsconfig includes, so `include`, `exclude` and `files` mean exactly what they mean to `tsc`: TypeScript 5 and 6 through their compiler API, TypeScript 7 through its `typescript/unstable/sync` API and `tsc --showConfig`.
 - **Nothing is emitted.** The run sets `noEmit` and turns off `composite`, `incremental` and `emitDeclarationOnly`, and clears `outDir`, `declarationDir`, `mapRoot`, `sourceRoot` and `tsBuildInfoFile`, so no JavaScript, declaration or `.tsbuildinfo` file is written. A `composite` project keeps `declaration` on, which `isolatedDeclarations` needs, and a tsconfig with `references` loses `rootDir`, since the files of the referenced projects are read from source and are never under it.
 - **Your files are not touched.** No tsconfig of the project is ever written. The temporary tsconfig goes in a new directory, `.tscfiles-XXXXXX`, next to the tsconfig it extends, created with a random name and readable only by you. It is not in the system temporary directory because TypeScript resolves `types` such as `node` or `vite/client` from where the tsconfig lives, and would not find them there. The directory is removed when the run ends, also when `tsc` fails, times out or the run is interrupted with Ctrl-C or `SIGTERM`.
 - **The project's own TypeScript.** `tsc` comes from the `typescript` package in the nearest `node_modules` above the tsconfig, and runs with the same Node.js as tscfiles, never through a shell. There is no fallback to a global `tsc`: without TypeScript in the project, tscfiles exits 2. File names reach `tsc` only inside the temporary tsconfig, never as arguments, so no file name can be read as a `tsc` option.
@@ -144,13 +144,12 @@ For each tsconfig, tscfiles writes a temporary tsconfig like this one and runs `
 - **Files that import the given files are not checked.** Changing an exported type can break a file you did not pass. Keep a full `tsc --noEmit` or `tsc -b` in CI.
 - **Global declarations must be in declaration files.** A `.ts` file without imports or exports that declares globals is only part of the check when you pass it.
 - **Referenced projects are read from source.** An import from another project in `references` is checked from its `.ts` files with the options of the importing file's tsconfig, not from that project's built `.d.ts` output, so nothing has to be built first. Errors in those files only show with `--all`.
-- **TypeScript 7 is not supported yet.** tscfiles reads tsconfig files through the TypeScript API that versions 5 and 6 ship, which the native TypeScript 7 package does not have; it exits 2 when it finds TypeScript 7.
+- **TypeScript 7 support relies on an unstable API.** TypeScript 7 has no compiler API in JavaScript, so tscfiles reads tsconfig files through `typescript/unstable/sync`, which a later 7.x release may change. It is tested with TypeScript 7.0. That API also accepts a tsconfig that does not parse, so with TypeScript 7 the error comes from `tsc`, located in the tsconfig, with exit code 1 rather than 2. `vue-tsc` does not run on TypeScript 7, so `--vue` needs TypeScript 5 or 6.
 - **`node_modules` is required.** Yarn Plug'n'Play installs have none, so tscfiles cannot find TypeScript there.
 - **`SIGKILL` leaves the temporary directory behind**, since nothing can run after it. It is safe to delete, and `.tscfiles-*` can go in `.gitignore`.
 
 ## Roadmap
 
-- TypeScript 7, the native compiler.
 - Ignoring chosen error codes, which `tsc` has no option for ([microsoft/TypeScript#19139](https://github.com/microsoft/TypeScript/issues/19139)).
 - `--changed`: check the TypeScript files that differ from git's `HEAD`, without lint-staged.
 
@@ -170,7 +169,7 @@ Requires Node.js 22 or newer; the tests run `src/cli.ts` directly, which needs 2
 
 `node dist/cli.js <file...>` runs the build, and `node src/cli.ts <file...>` runs the source directly. There are no runtime dependencies. `src/project.ts` finds TypeScript and the tsconfig for each file, `src/paths.ts` compares paths, `src/check.ts` writes the temporary tsconfig and runs `tsc`, `src/diagnostics.ts` reads its output, and `src/main.ts` handles the options and the report.
 
-The tests build small projects in temporary directories and run real TypeScript 5.0, 5.9 and 6.0 against them (the `typescript-5.0`, `typescript-5` and `typescript` devDependencies), including monorepos, project references, `extends` chains, global declaration files and path aliases. Stand-ins for `tsc` and `vue-tsc` cover crashes, timeouts, interruption and the contents of the temporary tsconfig, and `src/package.test.ts` installs the packed package into a project and runs it.
+The tests build small projects in temporary directories and run real TypeScript 5.0, 5.9, 6.0 and 7.0 against them (the `typescript-5.0`, `typescript-5`, `typescript` and `typescript-7` devDependencies), including monorepos, project references, `extends` chains, global declaration files and path aliases. Stand-ins for `tsc` and `vue-tsc` cover crashes, timeouts, interruption and the contents of the temporary tsconfig, and `src/package.test.ts` installs the packed package into a project and runs it.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
