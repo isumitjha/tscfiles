@@ -37,7 +37,7 @@
         "prepare": "npm run build"
     },
     "devDependencies": {
-        "@biomejs/biome": "2.6.10",
+        "@biomejs/biome": "2.6.11",
         "@types/node": "^22.20.7",
         "typescript": "~6.0.3",
         "typescript-5": "npm:typescript@~5.9.3",
